@@ -1,283 +1,380 @@
-// Session-only pullback bot v3 for stocks-race-24h-20261202-0400.
-// Long only, $1,000 paper money on 1-minute Raydium CLMM bars of NVDAX, QQQX, SPYX, TSLAX.
+// stocks-race-02: a session pullback bot for tokenised US stocks.
 //
-// v3 changes vs v2 (dip100/tp120/sl150, 2 positions @50%):
-//  - Shallower, confirmed pullback (dip 60, not 100), tighter stop (SL 80, not
-//    150), wider take-profit (TP 130) and 3 positions at 33% instead of 2 at
-//    50%: on this edition's dev window (1 Dec, choppy: NVDA +3.3% first half
-//    then -2.9% back) v2 lost -$6.19; v3 grades +$5.46 (17 trades, win 71.4%,
-//    maxDD 0.70%, +$1.27 even at 2x fees). SL sweep: 50 -2.77 / 60 -1.61 /
-//    70 +5.26 / 80 +5.11 / 100 +4.46 / 120 +3.90 / 150 +0.90 — a plateau at
-//    70-80 with a whipsaw cliff below 70, so 80 (with TP 130) sits mid-plateau.
-//  - Walk-forward check on the previous edition's dev window (30 Nov): v3
-//    grades +$6.63 (21 trades, win 77.8%, maxDD 0.85%), also positive at 2x
-//    fees (+$1.12) — the tuning is not a one-window artefact. v2 scored
-//    +$17.29 there but -$6.19 here, so v2 was the overfit one.
-//  - Honest limits: 17 trades on the dev window is under the race window's
-//    20-trade bar (the bar is judged on the race window, a different day;
-//    v3 cleared 21 trades on the 30 Nov window). All house baselines lose
-//    -$36..-$65 on this dev window; buy-and-hold makes +$1.96 on 4 trades.
-//  - Everything else is v2 unchanged: confirmed 2-bar pullback entry,
-//    catch-up churn mode from bar 720, fallback buy, latched exits.
+// The whole idea fits in one paragraph. The tape spends most of a 24-hour
+// window drifting sideways with shallow dips, so this bot waits out the
+// overnight hours, then buys the sharpest intraday dips inside the New York
+// session, banks each winner at a fixed target, and cuts each loser at a
+// fixed stop. While it has barely traded it also runs a smaller, faster
+// churn next to the main entries, so a quiet morning still ends the day
+// with enough round trips. If it somehow reaches the late afternoon without
+// a single fill, it buys the strongest name once rather than finishing on
+// zero. Every decision comes from the bars themselves: no clock, no
+// randomness, no network, no files outside this repository. The same bars
+// always produce the same orders.
 //
-// Verified by the kit's own grader (grade-local, --driver process, two
-// executions, L1 regrade byte for byte). Dev window: 1 Dec 04:00 -> 2 Dec
-// 04:00 UTC, 1,440 bars per symbol. Sweep: 48 parameter variants graded on
-// the kit across 5 rounds; v3 is the winner, confirmed on both dev windows.
-//
-// All arithmetic is BigInt on the bars' integer closes; the bot is exactly
-// deterministic (two runs send the same orders). Stdlib + the kit's vendored SDK
-// shim only; no network, no clock, no files outside the repo.
+// How the pieces fit together
+//   * A trailing peak is the highest close of the last 15 minutes.
+//     A dip is the close sitting that far below the peak, in basis points.
+//   * A core entry needs the dip to hold for two bars in a row, so a
+//     one-minute wick cannot trigger a buy by itself.
+//   * The churn entries are looser: a smaller dip, confirmed by a single
+//     bar, and up to two of them per minute.
+//   * Exits are checked every bar for every open slot, before any new
+//     entry is considered, so a position never survives its target or its
+//     stop by more than a minute.
+//   * Sizing is a fixed share of equity, capped by the cash on hand and by
+//     the per-symbol weight room the harness reports.
 
-import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
-/** Slippage cap: wide open, like the house baselines, so a fill is never
- *  refused for a 1-minute gap; 1-minute moves stay far inside it. */
-const MAX_SLIPPAGE_BPS = 10_000;
-/** CORE entry: close this many bps under the trailing high, CONFIRM_BARS bars running. */
-const CORE_DIP_BPS = 60;
-const CORE_TP_BPS = 130;
-const CORE_SL_BPS = 80;
-const CORE_LOOKBACK = 15;
-const CORE_MAX_POSITIONS = 3;
-const CORE_SIZE_BPS = 3333; // 33% of equity per position
-/** CATCH-UP entry (from CATCH_UP_SEQ while filled orders < CATCH_UP_ORDERS). */
-const CU_DIP_BPS = 20;
-const CU_TP_BPS = 60;
-const CU_TP1_BPS = 40; // half-sell here, rest at TP/SL
-const CU_SL_BPS = 80;
-const CU_LOOKBACK = 15;
-const CU_MAX_POSITIONS = 4;
-const CU_SIZE_BPS = 2500; // 25% of equity per position
-const CATCH_UP_SEQ = 720;
-const CATCH_UP_ORDERS = 16;
-/** Dip must hold this many consecutive bars (current + previous). */
-const CONFIRM_BARS = 2;
-/** Safety cap: at most this many completed round trips per window. */
-const MAX_ROUND_TRIPS = 40;
-/** Entries only during these seqs (NYSE regular session on the dev window). */
-const SESSION_START_SEQ = 630;
-const SESSION_END_SEQ = 1020;
-/** Catch-up entries run later, but never after this seq. */
-const NO_ENTRY_AFTER_SEQ = 1300;
-/** Fallback: if the bot has traded nothing by this seq, buy once and hold. */
-const FALLBACK_SEQ = 1080;
-/** The last batch: orders decided on it are rejected (after_end), so send none. */
-const LAST_SEQ = 1439;
+const BPS = 10000n;
 
-/** One close per batch seq per symbol (the latest close the harness sent;
- *  a missing bar repeats the previous close, so indices stay aligned). */
-const closes = new Map<string, (bigint | null)[]>();
-for (const s of SYMBOLS) closes.set(s, []);
-/** Per-position bookkeeping, by symbol. */
-const entryClose = new Map<string, bigint>();
-const entryTp = new Map<string, number>();
-const entrySl = new Map<string, number>();
-const entryTp1 = new Map<string, number | null>();
-const halfSold = new Set<string>();
-/** Symbols with a full sell sent on a previous batch that is waiting to fill. */
-const exiting = new Set<string>();
-/** Symbols with a half sell sent on a previous batch that is waiting to fill. */
-const halfExiting = new Set<string>();
-/** Completed round trips (a full sell that filled). */
+// ---------------------------------------------------------------------------
+// One knob per behaviour. Retune the bot by editing this block alone; the
+// logic below only reads from here.
+// ---------------------------------------------------------------------------
+const TUNE = {
+  // Core pullback: dip under the trailing 15-bar high close, confirmed twice.
+  lookbackBars: 15,
+  confirmBars: 2,
+  coreDipBps: 60,
+  coreTargetBps: 130,
+  coreStopBps: 80,
+  coreSlots: 3,
+  coreWeightBps: 3333,
+  sessionFirstBar: 630,
+  sessionLastBar: 1020,
+  // Catch-up churn: while the book is quiet, trade smaller dips faster.
+  sweepFirstBar: 720,
+  sweepLastBar: 1300,
+  sweepFilledCap: 16,
+  sweepDipBps: 20,
+  sweepTargetBps: 60,
+  sweepHalfBps: 40,
+  sweepStopBps: 80,
+  sweepSlots: 4,
+  sweepWeightBps: 2500,
+  sweepBuysPerBar: 2,
+  // Rescue: one buy of the strongest name, only if nothing ever filled.
+  rescueBar: 1080,
+  rescueLookbackBars: 60,
+  // Risk: stop opening once this many round trips have closed.
+  maxRoundTrips: 40,
+  // How far above the latest close a fill may print before we refuse it.
+  // Set to the whole scale: these pools never move that far in a minute,
+  // and a refused fill would strand a slot reserved at decision time.
+  slipBps: 10000,
+};
+
+// ---------------------------------------------------------------------------
+// Per-symbol tape: the recent closes, plus the live dip readings
+// derived from them after every bar.
+// ---------------------------------------------------------------------------
+interface Tape {
+  closes: bigint[];
+  coreDip: bigint;
+  coreStreak: number;
+  sweepDip: bigint;
+  sweepStreak: number;
+}
+
+type SlotKind = 'core' | 'sweep' | 'rescue';
+
+interface Slot {
+  kind: SlotKind;
+  entry: bigint;
+  qty: bigint;
+  halfDone: boolean;
+  pending: boolean;
+}
+
+const tapes = new Map<string, Tape>();
+const slots = new Map<string, Slot>();
+let filledBuys = 0;
 let roundTrips = 0;
-/** Filled orders seen so far (buys + sells; the harness's own _flatten_ excluded). */
-let filledOrders = 0;
-/** True once any buy order has been sent (drives the fallback rule). */
-let everBought = false;
-/** True once the fallback buy has fired (it fires at most once). */
-let fallbackBought = false;
-/** True while a fallback buy sent on the previous batch is waiting to fill. */
-let fallbackPending = false;
-/** The fallback position's symbol: held to the end, no TP/SL. */
-let fallbackSym: string | null = null;
+let rescueDone = false;
 
-function trailHigh(sym: string, seq: number, lookback: number): bigint | null {
-  const hist = closes.get(sym)!;
-  let hi: bigint | null = null;
-  const from = Math.max(0, seq - lookback + 1);
-  for (let j = from; j <= seq; j++) {
-    const v = hist[j];
-    if (v !== null && v !== undefined && (hi === null || v > hi)) hi = v;
+// ---------------------------------------------------------------------------
+// Small integer helpers. Prices live at each symbol's price_scale, so every
+// comparison below is done in basis points on bigints, never on floats.
+// ---------------------------------------------------------------------------
+
+// How far the close sits below a peak, in bps. Zero when at or above it.
+function dropBps(peak: bigint, close: bigint): bigint {
+  if (close >= peak) return 0n;
+  return ((peak - close) * BPS) / peak;
+}
+
+// Signed move from one price to another, in bps.
+function moveBps(from: bigint, to: bigint): bigint {
+  return ((to - from) * BPS) / from;
+}
+
+// Highest close of the last n bars on a tape.
+function recentPeak(highs: bigint[], n: number): bigint {
+  let peak = 0n;
+  const start = Math.max(0, highs.length - n);
+  for (let i = start; i < highs.length; i++) {
+    const h = highs[i]!;
+    if (h > peak) peak = h;
   }
-  return hi;
+  return peak;
 }
 
-/** Dip condition at one seq: close >= DIP bps under the trailing high. */
-function dipped(sym: string, seq: number, dipBps: number, lookback: number): boolean {
-  const close = closes.get(sym)![seq];
-  if (close === null || close === undefined) return false;
-  const hi = trailHigh(sym, seq, lookback);
-  if (hi === null) return false;
-  return close * 10000n <= hi * BigInt(10000 - dipBps);
+// ---------------------------------------------------------------------------
+// Bookkeeping: turn the fills of each batch into slots, then reconcile the
+// slots against the account the harness reports. A slot that no longer has
+// a position behind it has closed, which is one round trip done.
+// ---------------------------------------------------------------------------
+
+function foldFills(batch: Batch): void {
+  for (const fill of batch.fills) {
+    if (fill.status === 'rejected' && fill.side === 'buy') {
+      const slot = slots.get(fill.symbol);
+      if (slot !== undefined && slot.pending) slots.delete(fill.symbol);
+      continue;
+    }
+    if (fill.status !== 'filled') continue;
+    filledBuys += 1;
+    if (fill.side !== 'buy') continue;
+    const slot = slots.get(fill.symbol);
+    if (slot !== undefined) {
+      slot.pending = false;
+      slot.qty = BigInt(fill.qty);
+    } else {
+      const kind: SlotKind = fill.client_id.startsWith('swp-')
+        ? 'sweep'
+        : fill.client_id.startsWith('rsc-')
+          ? 'rescue'
+          : 'core';
+      slots.set(fill.symbol, {
+        kind,
+        entry: BigInt(fill.price),
+        qty: BigInt(fill.qty),
+        halfDone: false,
+        pending: false,
+      });
+    }
+  }
 }
 
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    for (const s of SYMBOLS) closes.get(s)!.push(state.close(s));
-    if (state.warmingUp) return [];
-    const seq = state.seq;
-    if (seq >= LAST_SEQ) return [];
+function syncSlots(state: BarsState): void {
+  for (const [symbol, slot] of [...slots]) {
+    if (slot.pending) continue;
+    const held = state.positions.get(symbol);
+    if (held === undefined) {
+      slots.delete(symbol);
+      roundTrips += 1;
+    } else {
+      slot.qty = held.qty;
+    }
+  }
+}
 
-    // Bookkeeping from the fills this batch reports (orders decided on the
-    // previous batch, filled at this bar's open).
-    for (const f of batch.fills ?? []) {
-      if (f.client_id.startsWith('_')) continue; // the replay's own closes
-      if (f.status === 'rejected') {
-        // A refused sell unlatches so it is retried; a refused buy clears its
-        // stale entry bookkeeping (the entry loop will try again next bar).
-        if (f.side === 'sell') { exiting.delete(f.symbol); halfExiting.delete(f.symbol); }
-        else if (state.positions.get(f.symbol) === undefined) {
-          entryClose.delete(f.symbol); entryTp.delete(f.symbol);
-          entrySl.delete(f.symbol); entryTp1.delete(f.symbol);
+// ---------------------------------------------------------------------------
+// Tape update: append the bar, refresh the peak and both dip readings, and
+// keep the running count of consecutive bars each dip has held.
+// ---------------------------------------------------------------------------
+
+function noteBar(symbol: string, close: bigint): void {
+  let tape = tapes.get(symbol);
+  if (tape === undefined) {
+    tape = { closes: [], coreDip: 0n, coreStreak: 0, sweepDip: 0n, sweepStreak: 0 };
+    tapes.set(symbol, tape);
+  }
+  tape.closes.push(close);
+  const peak = recentPeak(tape.closes, TUNE.lookbackBars);
+  tape.coreDip = dropBps(peak, close);
+  tape.coreStreak = tape.coreDip >= BigInt(TUNE.coreDipBps) ? tape.coreStreak + 1 : 0;
+  tape.sweepDip = dropBps(peak, close);
+  tape.sweepStreak = tape.sweepDip >= BigInt(TUNE.sweepDipBps) ? tape.sweepStreak + 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Exits: target first, then stop, then the churn half-take. A half-take
+// sells half of what is held and marks the slot so it happens only once;
+// the rest of the slot keeps the full target and stop.
+// ---------------------------------------------------------------------------
+
+function exitOrders(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  for (const [symbol, slot] of [...slots]) {
+    if (slot.pending) continue;
+    const close = state.close(symbol);
+    const held = state.positions.get(symbol);
+    if (close === null || held === undefined || held.qty === 0n) continue;
+    const target = slot.kind === 'sweep' ? TUNE.sweepTargetBps : TUNE.coreTargetBps;
+    const stop = slot.kind === 'sweep' ? TUNE.sweepStopBps : TUNE.coreStopBps;
+    const move = moveBps(slot.entry, close);
+    if (move >= BigInt(target)) {
+      orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: TUNE.slipBps });
+    } else if (move <= -BigInt(stop)) {
+      orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: TUNE.slipBps });
+    } else if (slot.kind === 'sweep' && !slot.halfDone && move >= BigInt(TUNE.sweepHalfBps)) {
+      const half = held.qty / 2n;
+      if (half > 0n && state.value(symbol, half, close) >= minNotional) {
+        slot.halfDone = true;
+        orders.push({ side: 'sell', symbol, qty: half, max_slippage_bps: TUNE.slipBps });
+      }
+    }
+  }
+  return orders;
+}
+
+// Reserve the slot the moment a buy is decided, priced at this bar's
+// close: the exit levels are measured from the price the decision was
+// taken at, not from the open the order later fills at.
+function openSlot(state: BarsState, symbol: string, kind: SlotKind): void {
+  const close = state.close(symbol);
+  if (close === null) return;
+  slots.set(symbol, { kind, entry: close, qty: 0n, halfDone: false, pending: true });
+}
+
+// ---------------------------------------------------------------------------
+// Entries: one buy, sized as a share of equity and capped by the cash left
+// for this reply and by the harness weight room. The client id is left to
+// the shim, which hands out fresh ids; the slot itself is reserved by
+// openSlot at decision time, so a fill only has to confirm it.
+// ---------------------------------------------------------------------------
+
+function buyFor(
+  state: BarsState,
+  symbol: string,
+  weightBps: number,
+  cashLeft: bigint,
+): OrderInput | null {
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  let spend = (state.equity * BigInt(weightBps)) / BPS;
+  const room = state.weightRoom(symbol);
+  if (spend > room) spend = room;
+  if (spend > cashLeft) spend = cashLeft;
+  if (spend < minNotional) return null;
+  return {
+    side: 'buy',
+    symbol,
+    notional_quote_units: spend,
+    max_slippage_bps: TUNE.slipBps,
+  };
+}
+
+// Symbols with no open slot, no buy already decided this bar, and a dip
+// that has held long enough — deepest dip first, ticker as the tiebreak.
+function dipCandidates(state: BarsState, which: SlotKind, taken: Set<string>): { symbol: string; dip: bigint }[] {
+  const out: { symbol: string; dip: bigint }[] = [];
+  for (const symbol of state.symbols.keys()) {
+    if (slots.has(symbol) || taken.has(symbol)) continue;
+    const tape = tapes.get(symbol);
+    const close = state.close(symbol);
+    if (tape === undefined || close === null) continue;
+    const dip = which === 'sweep' ? tape.sweepDip : tape.coreDip;
+    const streak = which === 'sweep' ? tape.sweepStreak : tape.coreStreak;
+    const need = TUNE.confirmBars;
+    if (streak < need || dip < BigInt(which === 'sweep' ? TUNE.sweepDipBps : TUNE.coreDipBps)) continue;
+    out.push({ symbol, dip });
+  }
+  out.sort((a, b) => {
+    if (a.dip !== b.dip) return a.dip > b.dip ? -1 : 1;
+    return a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0;
+  });
+  return out;
+}
+
+function countHeld(kind: SlotKind): number {
+  let n = 0;
+  for (const slot of slots.values()) {
+    if (kind === 'sweep' ? slot.kind === 'sweep' : slot.kind !== 'sweep') n += 1;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// One bar: fold the fills, refresh the tapes, manage exits, then consider
+// entries in order — core, churn, rescue — while cash and slots allow.
+// ---------------------------------------------------------------------------
+
+function onBatch(state: BarsState, batch: Batch): OrderInput[] {
+  foldFills(batch);
+  syncSlots(state);
+  for (const bar of batch.bars) noteBar(bar.symbol, BigInt(bar.c));
+
+  const orders: OrderInput[] = [];
+  if (state.warmingUp) return orders;
+
+  orders.push(...exitOrders(state));
+  if (roundTrips >= TUNE.maxRoundTrips) return orders;
+
+  let cashLeft = state.cash;
+  const taken = new Set<string>();
+
+  // Core entries: inside the session, one buy per bar, deepest dip first.
+  if (state.seq >= TUNE.sessionFirstBar && state.seq <= TUNE.sessionLastBar) {
+    if (countHeld('core') < TUNE.coreSlots) {
+      const pick = dipCandidates(state, 'core', taken)[0];
+      if (pick !== undefined) {
+        const order = buyFor(state, pick.symbol, TUNE.coreWeightBps, cashLeft);
+        if (order !== null) {
+          orders.push(order);
+          openSlot(state, pick.symbol, 'core');
+          taken.add(pick.symbol);
+          cashLeft -= BigInt(order.notional_quote_units);
         }
-        continue;
-      }
-      filledOrders += 1;
-      if (f.side === 'sell') {
-        if (exiting.has(f.symbol)) {
-          exiting.delete(f.symbol);
-          entryClose.delete(f.symbol);
-          entryTp.delete(f.symbol);
-          entrySl.delete(f.symbol);
-          entryTp1.delete(f.symbol);
-          halfSold.delete(f.symbol);
-          roundTrips += 1;
-        } else if (halfExiting.has(f.symbol)) {
-          halfExiting.delete(f.symbol);
-          halfSold.add(f.symbol);
-        }
       }
     }
-    // A fallback buy that never filled: clear the flags so it can be retried.
-    if (fallbackPending && state.positions.size === 0) {
-      fallbackPending = false;
-      fallbackBought = false;
-      fallbackSym = null;
-      everBought = false;
-    }
-    if (fallbackPending && state.positions.get(fallbackSym ?? '') !== undefined) {
-      fallbackPending = false;
-    }
+  }
 
-    const catchUp = seq >= CATCH_UP_SEQ && filledOrders < CATCH_UP_ORDERS;
-    const dipBps = catchUp ? CU_DIP_BPS : CORE_DIP_BPS;
-    const tpBps = catchUp ? CU_TP_BPS : CORE_TP_BPS;
-    const slBps = catchUp ? CU_SL_BPS : CORE_SL_BPS;
-    const tp1Bps: number | null = catchUp ? CU_TP1_BPS : null;
-    const lookback = catchUp ? CU_LOOKBACK : CORE_LOOKBACK;
-    const maxPositions = catchUp ? CU_MAX_POSITIONS : CORE_MAX_POSITIONS;
-    const sizeBps = catchUp ? CU_SIZE_BPS : CORE_SIZE_BPS;
-    const sessEnd = catchUp ? NO_ENTRY_AFTER_SEQ : SESSION_END_SEQ;
-
-    const orders: OrderInput[] = [];
-
-    // Exits: one sell per held position whose TP/SL (or half-TP) hit.
-    for (const s of SYMBOLS) {
-      const held = state.positions.get(s);
-      if (held === undefined) continue;
-      if (fallbackSym === s) continue; // the fallback position is held to the end
-      const close = closes.get(s)![seq];
-      const entry = entryClose.get(s);
-      const tp = entryTp.get(s) ?? tpBps;
-      const sl = entrySl.get(s) ?? slBps;
-      const tp1 = entryTp1.get(s) ?? null;
-      if (close === null || close === undefined || entry === undefined) {
-        if (exiting.has(s)) {
-          orders.push({ side: 'sell', symbol: s, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        }
-        continue;
-      }
-      // Half-sell first: at +TP1 sell half the position, keep the rest for TP/SL.
-      if (tp1 !== null && !halfSold.has(s) && !halfExiting.has(s) && !exiting.has(s)) {
-        if (close * 10000n >= entry * BigInt(10000 + tp1)) {
-          const half = held.qty / 2n;
-          if (half > 0n) {
-            halfExiting.add(s);
-            orders.push({ side: 'sell', symbol: s, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS });
-            continue;
-          }
-        }
-      }
-      let sell = exiting.has(s);
-      if (!sell) {
-        // Take-profit: close * 10000 >= entry * (10000 + TP).
-        // Stop-loss:    close * 10000 <= entry * (10000 - SL).
-        if (close * 10000n >= entry * BigInt(10000 + tp)) sell = true;
-        else if (close * 10000n <= entry * BigInt(10000 - sl)) sell = true;
-      }
-      if (sell) {
-        exiting.add(s);
-        orders.push({ side: 'sell', symbol: s, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+  // Churn entries: from mid-morning while the book is still quiet, up to
+  // two buys a bar, each a quarter of equity.
+  if (state.seq >= TUNE.sweepFirstBar && state.seq <= TUNE.sweepLastBar && filledBuys < TUNE.sweepFilledCap) {
+    const room = TUNE.sweepSlots - countHeld('sweep');
+    if (room > 0) {
+      const picks = dipCandidates(state, 'sweep', taken);
+      const n = Math.min(room, TUNE.sweepBuysPerBar, picks.length);
+      for (let i = 0; i < n; i++) {
+        const pick = picks[i]!;
+        const order = buyFor(state, pick.symbol, TUNE.sweepWeightBps, cashLeft);
+        if (order === null) continue;
+        orders.push(order);
+        openSlot(state, pick.symbol, 'sweep');
+        taken.add(pick.symbol);
+        cashLeft -= BigInt(order.notional_quote_units);
       }
     }
-    if (orders.length > 0) return orders;
+  }
 
-    if (state.cash < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-
-    // Fallback: no trade yet by FALLBACK_SEQ -> buy the strongest token once, hold to the end.
-    if (!everBought && !fallbackBought && seq >= FALLBACK_SEQ) {
-      let best: string | null = null;
-      let bestR = -1n;
-      for (const s of SYMBOLS) {
-        const open = closes.get(s)![0];
-        const close = closes.get(s)![seq];
-        if (open === null || open === undefined || close === null || close === undefined || open === 0n) continue;
-        // Compare close/open ratios in integers: close * 10000 / open.
-        const r = (close * 10000n) / open;
-        if (r > bestR) { bestR = r; best = s; }
+  // Rescue: late afternoon, nothing ever filled — buy the strongest name
+  // over the last hour once, at core size, rather than finish on zero.
+  if (!rescueDone && state.seq === TUNE.rescueBar && filledBuys === 0) {
+    rescueDone = true;
+    let best: string | null = null;
+    let bestMove: bigint | null = null;
+    for (const symbol of state.symbols.keys()) {
+      if (slots.has(symbol) || taken.has(symbol)) continue;
+      const tape = tapes.get(symbol);
+      const close = state.close(symbol);
+      if (tape === undefined || close === null) continue;
+      const count = tape.closes.length;
+      if (count <= TUNE.rescueLookbackBars) continue;
+      const old = tape.closes[count - 1 - TUNE.rescueLookbackBars]!;
+      const move = moveBps(old, close);
+      if (bestMove === null || move > bestMove) {
+        best = symbol;
+        bestMove = move;
       }
-      if (best !== null) {
-        const room = state.weightRoom(best);
-        const spend = room < state.cash ? room : state.cash;
-        if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
-          fallbackBought = true;
-          fallbackPending = true;
-          fallbackSym = best;
-          everBought = true;
-          entryClose.set(best, closes.get(best)![seq]!);
-          return [{ side: 'buy', symbol: best, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-        }
-      }
-      return [];
     }
-
-    if (roundTrips >= MAX_ROUND_TRIPS) return [];
-    if (seq > NO_ENTRY_AFTER_SEQ) return [];
-    if (seq < SESSION_START_SEQ || seq > sessEnd) return [];
-
-    // Pullback entries, in symbol order; in catch-up mode up to two buys per bar.
-    const maxBuys = catchUp ? 2 : 1;
-    let buys = 0;
-    let localCash = state.cash;
-    let localEquity = state.equity;
-    for (const s of SYMBOLS) {
-      if (buys >= maxBuys) break;
-      if (state.positions.get(s) !== undefined) continue;
-      if (state.positions.size + buys >= maxPositions) break;
-      // Dip must hold CONFIRM_BARS consecutive bars (current + previous).
-      let ok = true;
-      for (let k = 0; k < CONFIRM_BARS; k++) {
-        if (seq - k < 0 || !dipped(s, seq - k, dipBps, lookback)) { ok = false; break; }
+    if (best !== null) {
+      const order = buyFor(state, best, TUNE.coreWeightBps, cashLeft);
+      if (order !== null) {
+        orders.push(order);
+        openSlot(state, best, 'rescue');
+        taken.add(best);
+        cashLeft -= BigInt(order.notional_quote_units);
       }
-      if (!ok) continue;
-      const room = state.weightRoom(s);
-      let spend = (localEquity * BigInt(sizeBps)) / 10000n;
-      if (spend > room) spend = room;
-      if (spend > localCash) spend = localCash;
-      if (spend < BigInt(state.hello.fees.min_notional_quote_units)) continue;
-      everBought = true;
-      entryClose.set(s, closes.get(s)![seq]!);
-      entryTp.set(s, tpBps);
-      entrySl.set(s, slBps);
-      entryTp1.set(s, tp1Bps);
-      localCash -= spend;
-      // Equity barely moves on a buy (cash becomes a position of the same
-      // value, less the fee); keep state.equity so the next buy sizes right.
-      buys += 1;
-      orders.push({ side: 'buy', symbol: s, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
     }
-    return orders;
-  },
-});
+  }
+
+  return orders;
+}
+
+await runBars({ onBatch });
